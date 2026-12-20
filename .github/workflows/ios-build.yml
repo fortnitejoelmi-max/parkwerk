@@ -1,0 +1,97 @@
+name: iOS Build (unsigned IPA)
+
+# Baut aus dem Godot-Projekt ein Xcode-Projekt, kompiliert es auf einem
+# macOS-Runner OHNE Signierung und legt die unsignierte IPA zusammen mit
+# IPA-INFO.txt (SHA-256 + Groesse) und xcodebuild.log auf den Branch
+# "builds" (Orphan-Branch, wird bei jedem Lauf ersetzt).
+# Die IPA ist NICHT signiert - sie laesst sich erst nach Re-Signierung
+# (z. B. AltStore/SideStore oder eigenes Zertifikat) auf einem Geraet
+# installieren.
+#
+# Das eigentliche Projekt liegt als parkwerk-snapshot.zip im Repo-Root
+# (Einmal-Upload per Browser) und wird direkt nach dem Checkout ins
+# Workspace-Root entpackt; die Binaer-Assets laedt danach
+# tools/ci/fetch_assets.sh aus den CC0-Quellen nach.
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Projekt-Snapshot entpacken
+        run: |
+          ls -la parkwerk-snapshot.zip
+          unzip -o parkwerk-snapshot.zip
+          ls -la
+          test -f project.godot
+
+      - name: Assets laden (CC0-Quellen)
+        run: bash tools/ci/fetch_assets.sh
+
+      - name: Godot 4.8 + Export-Templates laden
+        run: |
+          curl -sL --fail -o /tmp/godot.zip https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_macos.universal.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          curl -sL --fail -o /tmp/templates.tpz https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz
+          mkdir -p "$HOME/Library/Application Support/Godot/export_templates/4.8.stable"
+          unzip -q /tmp/templates.tpz -d /tmp/templates
+          cp -R /tmp/templates/templates/. "$HOME/Library/Application Support/Godot/export_templates/4.8.stable/"
+          /tmp/godot/Godot.app/Contents/MacOS/Godot --version
+
+      - name: Projekt importieren
+        run: /tmp/godot/Godot.app/Contents/MacOS/Godot --headless --import
+
+      - name: iOS-Export (Xcode-Projekt erzeugen)
+        run: |
+          mkdir -p ../builds/ios
+          /tmp/godot/Godot.app/Contents/MacOS/Godot --headless --export-release "iOS" ../builds/ios/PARKWERK
+
+      - name: Xcode-Build (unsigniert)
+        run: |
+          set -o pipefail
+          xcodebuild -project ../builds/ios/PARKWERK.xcodeproj \
+            -scheme PARKWERK -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ../builds/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee ../builds/xcodebuild.log | tail -25
+
+      - name: IPA packen
+        run: |
+          APP=$(find ../builds/dd/Build/Products -maxdepth 3 -name "*.app" | head -1)
+          echo "App-Bundle: $APP"
+          test -n "$APP"
+          rm -rf Payload
+          mkdir Payload
+          cp -R "$APP" Payload/
+          /usr/bin/zip -qry PARKWERK-Testbuild.ipa Payload
+          ls -la PARKWERK-Testbuild.ipa
+          { shasum -a 256 PARKWERK-Testbuild.ipa; du -h PARKWERK-Testbuild.ipa; date -u +"%Y-%m-%dT%H:%M:%SZ"; } > IPA-INFO.txt
+          cat IPA-INFO.txt
+
+      - name: Ergebnis auf builds-Branch sichern
+        run: |
+          cd "$RUNNER_TEMP"
+          git clone --quiet "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" pub
+          cd pub
+          git checkout --orphan builds
+          git rm -rf . > /dev/null 2>&1 || true
+          cp "${{ github.workspace }}/PARKWERK-Testbuild.ipa" .
+          cp "${{ github.workspace }}/IPA-INFO.txt" .
+          cp "${{ github.workspace }}/../builds/xcodebuild.log" . || true
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add -A
+          git commit -q -m "iOS Testbuild (unsigniert) von ${{ github.sha }}"
+          git push -f origin builds
