@@ -1,0 +1,7 @@
+[gd_scene load_steps=2 format=3 uid="uid://cparkwerkmobctl"]
+
+[ext_resource type="Script" path="res://Scripts/Mobile/mobile_controls.gd" id="1_mc"]
+
+[node name="MobileControls" type="CanvasLayer"]
+layer = 5
+script = ExtResource("1_mc")
